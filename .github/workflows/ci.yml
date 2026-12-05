@@ -1,34 +1,46 @@
-name: CI
-
+# CI on our self-hosted Contabo runners ([self-hosted, contabo*]); no GitHub-hosted minutes.
+# Every push (any branch) runs the full checks; same-repo PRs show that push run. pull_request runs only for forks.
+name: ci
 on:
+  push:
+    branches: ["**"]
   pull_request:
-    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && 'dispatch' || 'ci' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  lint-and-typecheck:
-    name: Lint & Type Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - run: npm run lint
-      - run: npx tsc --noEmit
+  node:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    uses: AbdulkareemKR/ci-workflows/.github/workflows/node.yml@9c7bbbc318facb80748578337245c486df03d556 # v1
+    permissions:
+      contents: read
+    with:
+      required-scripts: "lint typecheck build test:smoke"
 
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    needs: lint-and-typecheck
+  security:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    uses: AbdulkareemKR/ci-workflows/.github/workflows/security.yml@9c7bbbc318facb80748578337245c486df03d556 # v1
+    permissions:
+      contents: read
+    with:
+      base-sha: ${{ github.event.pull_request.base.sha || github.event.before }}
+
+  ci-gate:
+    # The one required check. The deploy job and the server-side gate look for this exact name.
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+    needs: [node, security]
+    runs-on: [self-hosted, contabo]
+    timeout-minutes: 2
+    permissions: {}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - run: npm run build
+      - name: All checks passed
         env:
-          DATABASE_URL: ""
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'to_entries | all(.value.result == "success")' >/dev/null
